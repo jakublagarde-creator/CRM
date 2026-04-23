@@ -1,0 +1,579 @@
+"""
+Time-Tracking CRM — Streamlit + Supabase
+==========================================
+Spustenie:  streamlit run main.py
+Konfigurácia: pozri .env.example alebo sekciu README nižšie
+"""
+
+import os
+import time
+from datetime import datetime, timezone, timedelta
+
+import pandas as pd
+import plotly.express as px
+import streamlit as st
+from dotenv import load_dotenv
+from supabase import create_client, Client
+
+# ─── Konfigurácia ────────────────────────────────────────────────────────────
+load_dotenv()                           # načíta .env súbor ak existuje
+
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
+SUPABASE_KEY = os.environ.get("SUPABASE_ANON_KEY", "")
+
+st.set_page_config(
+    page_title="TimeTrack CRM",
+    page_icon="⏱️",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# ─── Globálny CSS ─────────────────────────────────────────────────────────────
+st.markdown("""
+<style>
+    /* Hlavná paleta */
+    :root {
+        --primary:   #6C63FF;
+        --accent:    #FF6584;
+        --success:   #43D9AD;
+        --warning:   #FFB703;
+        --bg-card:   rgba(255,255,255,0.04);
+        --border:    rgba(255,255,255,0.10);
+    }
+
+    /* Karty */
+    .metric-card {
+        background: var(--bg-card);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 1.4rem 1.6rem;
+        text-align: center;
+    }
+    .metric-card h2 { font-size: 2.2rem; margin: 0; color: var(--primary); }
+    .metric-card p  { margin: 0; opacity: .6; font-size: .85rem; }
+
+    /* Tlačidlá */
+    div[data-testid="stButton"] > button {
+        border-radius: 8px;
+        font-weight: 600;
+        transition: opacity .2s;
+    }
+    div[data-testid="stButton"] > button:hover { opacity: .82; }
+
+    /* Sidebar nadpis */
+    .sidebar-logo {
+        font-size: 1.5rem;
+        font-weight: 800;
+        color: var(--primary);
+        letter-spacing: -1px;
+        margin-bottom: .5rem;
+    }
+
+    /* Aktívny timer */
+    .timer-running {
+        background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
+        border: 1px solid var(--success);
+        border-radius: 14px;
+        padding: 1.5rem;
+        text-align: center;
+    }
+    .timer-running h1 { font-size: 3.5rem; font-family: monospace; color: var(--success); margin: 0; }
+    .timer-running p  { opacity: .6; margin: 0; }
+</style>
+""", unsafe_allow_html=True)
+
+
+# ─── Supabase klient ──────────────────────────────────────────────────────────
+@st.cache_resource
+def get_supabase() -> Client:
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        st.error(
+            "⚠️ Chýba konfigurácia Supabase! "
+            "Nastav premenné `SUPABASE_URL` a `SUPABASE_ANON_KEY`."
+        )
+        st.stop()
+    return create_client(SUPABASE_URL, SUPABASE_KEY)
+
+
+supabase = get_supabase()
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# AUTH — prihlásenie / registrácia
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def auth_page():
+    """Stránka pre prihlásenie a registráciu."""
+    col_l, col_c, col_r = st.columns([1, 1.4, 1])
+    with col_c:
+        st.markdown('<div class="sidebar-logo">⏱️ TimeTrack CRM</div>', unsafe_allow_html=True)
+        st.subheader("Vitajte")
+
+        tab_login, tab_register = st.tabs(["Prihlásenie", "Registrácia"])
+
+        with tab_login:
+            email = st.text_input("E-mail", key="login_email")
+            password = st.text_input("Heslo", type="password", key="login_password")
+            if st.button("Prihlásiť sa", use_container_width=True):
+                try:
+                    res = supabase.auth.sign_in_with_password(
+                        {"email": email, "password": password}
+                    )
+                    st.session_state["session"] = res.session
+                    st.session_state["user"]    = res.user
+                    st.success("Prihlásenie úspešné!")
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Chyba: {e}")
+
+        with tab_register:
+            reg_email    = st.text_input("E-mail", key="reg_email")
+            reg_password = st.text_input("Heslo (min. 6 znakov)", type="password", key="reg_pass")
+            if st.button("Vytvoriť účet", use_container_width=True):
+                try:
+                    supabase.auth.sign_up(
+                        {"email": reg_email, "password": reg_password}
+                    )
+                    st.success(
+                        "Účet bol vytvorený! Skontroluj e-mail a potvrď registráciu, "
+                        "potom sa prihlás."
+                    )
+                except Exception as e:
+                    st.error(f"Chyba: {e}")
+
+
+def check_auth() -> bool:
+    """Vráti True ak je užívateľ prihlásený a session je platná."""
+    session = st.session_state.get("session")
+    if not session:
+        return False
+    # Obnov token ak expiroval
+    try:
+        refreshed = supabase.auth.get_session()
+        if refreshed and refreshed.session:
+            st.session_state["session"] = refreshed.session
+            st.session_state["user"]    = refreshed.user
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def get_user_id() -> str:
+    return st.session_state["user"].id
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# DATABÁZOVÉ FUNKCIE
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def db_get_clients() -> list[dict]:
+    """Vráti všetkých klientov prihláseného užívateľa."""
+    res = (
+        supabase.table("clients")
+        .select("*")
+        .eq("user_id", get_user_id())
+        .order("created_at", desc=True)
+        .execute()
+    )
+    return res.data or []
+
+
+def db_add_client(name: str, hourly_rate: float, note: str) -> None:
+    supabase.table("clients").insert({
+        "user_id":     get_user_id(),
+        "name":        name,
+        "hourly_rate": hourly_rate,
+        "note":        note,
+    }).execute()
+
+
+def db_delete_client(client_id: str) -> None:
+    supabase.table("clients").delete().eq("id", client_id).execute()
+
+
+def db_start_timer(client_id: str) -> str:
+    """Vytvorí nový záznam so started_at = teraz. Vráti ID záznamu."""
+    res = supabase.table("time_entries").insert({
+        "user_id":    get_user_id(),
+        "client_id":  client_id,
+        "started_at": datetime.now(timezone.utc).isoformat(),
+    }).execute()
+    return res.data[0]["id"]
+
+
+def db_stop_timer(entry_id: str, started_at_iso: str) -> None:
+    """Aktualizuje záznam — nastaví stopped_at a duration_seconds."""
+    stopped = datetime.now(timezone.utc)
+    started = datetime.fromisoformat(started_at_iso)
+    duration = int((stopped - started).total_seconds())
+    supabase.table("time_entries").update({
+        "stopped_at":       stopped.isoformat(),
+        "duration_seconds": duration,
+    }).eq("id", entry_id).execute()
+
+
+def db_get_entries_this_month() -> list[dict]:
+    """Vráti záznamy za aktuálny mesiac."""
+    now   = datetime.now(timezone.utc)
+    start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    res = (
+        supabase.table("time_entries")
+        .select("*, clients(name, hourly_rate)")
+        .eq("user_id", get_user_id())
+        .gte("started_at", start.isoformat())
+        .not_.is_("stopped_at", "null")
+        .order("started_at", desc=True)
+        .execute()
+    )
+    return res.data or []
+
+
+def db_get_all_entries() -> list[dict]:
+    """Vráti všetky dokončené záznamy."""
+    res = (
+        supabase.table("time_entries")
+        .select("*, clients(name, hourly_rate)")
+        .eq("user_id", get_user_id())
+        .not_.is_("stopped_at", "null")
+        .order("started_at", desc=True)
+        .execute()
+    )
+    return res.data or []
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# POMOCNÉ FUNKCIE
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def fmt_duration(seconds: int) -> str:
+    """Formátuje sekundy ako HH:MM:SS."""
+    h, r = divmod(int(seconds), 3600)
+    m, s = divmod(r, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}"
+
+
+def entries_to_df(entries: list[dict]) -> pd.DataFrame:
+    """Konvertuje záznamy na DataFrame s vypočítanými stĺpcami."""
+    if not entries:
+        return pd.DataFrame()
+    rows = []
+    for e in entries:
+        client      = e.get("clients") or {}
+        rate        = float(client.get("hourly_rate", 0))
+        dur_sec     = e.get("duration_seconds") or 0
+        dur_hrs     = dur_sec / 3600
+        rows.append({
+            "Klient":    client.get("name", "—"),
+            "Začiatok":  e["started_at"][:16].replace("T", " "),
+            "Koniec":    (e.get("stopped_at") or "")[:16].replace("T", " "),
+            "Trvanie":   fmt_duration(dur_sec),
+            "Hodiny":    round(dur_hrs, 2),
+            "Sadzba":    rate,
+            "Zárobok €": round(dur_hrs * rate, 2),
+        })
+    return pd.DataFrame(rows)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# SEKCIA: DASHBOARD
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def page_dashboard():
+    st.header("📊 Dashboard")
+    entries = db_get_entries_this_month()
+
+    total_sec  = sum(e.get("duration_seconds") or 0 for e in entries)
+    total_hrs  = total_sec / 3600
+    total_earn = sum(
+        (e.get("duration_seconds") or 0) / 3600 * float((e.get("clients") or {}).get("hourly_rate", 0))
+        for e in entries
+    )
+
+    # ── Metrické karty
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        st.markdown(
+            f'<div class="metric-card"><h2>{fmt_duration(total_sec)}</h2>'
+            f'<p>Odpracovaný čas tento mesiac</p></div>',
+            unsafe_allow_html=True,
+        )
+    with c2:
+        st.markdown(
+            f'<div class="metric-card"><h2>{total_hrs:.1f} h</h2>'
+            f'<p>Hodiny tento mesiac</p></div>',
+            unsafe_allow_html=True,
+        )
+    with c3:
+        st.markdown(
+            f'<div class="metric-card"><h2>{total_earn:.2f} €</h2>'
+            f'<p>Predpokladaný zárobok</p></div>',
+            unsafe_allow_html=True,
+        )
+
+    st.divider()
+
+    # ── Graf hodín podľa klienta
+    if entries:
+        df = entries_to_df(entries)
+
+        col_a, col_b = st.columns(2)
+
+        with col_a:
+            st.subheader("Hodiny podľa klienta")
+            agg = df.groupby("Klient")["Hodiny"].sum().reset_index()
+            fig = px.pie(
+                agg, values="Hodiny", names="Klient",
+                color_discrete_sequence=px.colors.sequential.Purples_r,
+            )
+            fig.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+            st.plotly_chart(fig, use_container_width=True)
+
+        with col_b:
+            st.subheader("Zárobok podľa klienta (€)")
+            agg2 = df.groupby("Klient")["Zárobok €"].sum().reset_index()
+            fig2 = px.bar(
+                agg2, x="Klient", y="Zárobok €",
+                color="Zárobok €",
+                color_continuous_scale="Purp",
+            )
+            fig2.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+            st.plotly_chart(fig2, use_container_width=True)
+
+        st.subheader("Posledné záznamy")
+        st.dataframe(df.head(10), use_container_width=True, hide_index=True)
+    else:
+        st.info("Zatiaľ žiadne záznamy tento mesiac. Spusti tracker! ⏱️")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# SEKCIA: KLIENTI
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def page_clients():
+    st.header("👥 Správa klientov")
+
+    # ── Formulár na pridanie
+    with st.expander("➕ Pridať nového klienta", expanded=True):
+        with st.form("add_client_form", clear_on_submit=True):
+            c1, c2 = st.columns([2, 1])
+            name  = c1.text_input("Meno klienta *")
+            rate  = c2.number_input("Hodinová sadzba (€) *", min_value=0.0, step=0.5, value=25.0)
+            note  = st.text_area("Poznámka", height=80)
+            submitted = st.form_submit_button("Uložiť klienta", use_container_width=True)
+            if submitted:
+                if not name.strip():
+                    st.warning("Meno klienta je povinné.")
+                else:
+                    db_add_client(name.strip(), rate, note.strip())
+                    st.success(f"Klient **{name}** bol pridaný.")
+                    st.rerun()
+
+    st.divider()
+
+    # ── Zoznam klientov
+    clients = db_get_clients()
+    if not clients:
+        st.info("Žiadni klienti. Pridaj prvého!")
+        return
+
+    st.subheader(f"Klienti ({len(clients)})")
+    for cl in clients:
+        col_name, col_rate, col_note, col_del = st.columns([2.5, 1, 2.5, 0.6])
+        col_name.markdown(f"**{cl['name']}**")
+        col_rate.markdown(f"`{cl['hourly_rate']} €/h`")
+        col_note.markdown(cl.get("note") or "—")
+        if col_del.button("🗑️", key=f"del_{cl['id']}", help="Vymazať klienta"):
+            db_delete_client(cl["id"])
+            st.rerun()
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# SEKCIA: TIME TRACKER
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def page_tracker():
+    st.header("⏱️ Trackovanie času")
+    clients = db_get_clients()
+
+    if not clients:
+        st.warning("Najprv pridaj aspoň jedného klienta v sekcii Klienti.")
+        return
+
+    # Session state pre aktívny timer
+    if "timer_running"    not in st.session_state: st.session_state["timer_running"]    = False
+    if "timer_entry_id"   not in st.session_state: st.session_state["timer_entry_id"]   = None
+    if "timer_started_at" not in st.session_state: st.session_state["timer_started_at"] = None
+    if "timer_client"     not in st.session_state: st.session_state["timer_client"]     = None
+
+    client_map = {cl["name"]: cl["id"] for cl in clients}
+
+    col_ctrl, col_display = st.columns([1, 1.5])
+
+    with col_ctrl:
+        selected_client = st.selectbox(
+            "Vyber klienta",
+            options=list(client_map.keys()),
+            disabled=st.session_state["timer_running"],
+        )
+
+        note_input = st.text_input(
+            "Poznámka k záznamu (voliteľné)",
+            disabled=st.session_state["timer_running"],
+        )
+
+        if not st.session_state["timer_running"]:
+            if st.button("▶️ Spustiť meranie", use_container_width=True, type="primary"):
+                cid = client_map[selected_client]
+                eid = db_start_timer(cid)
+                st.session_state["timer_running"]    = True
+                st.session_state["timer_entry_id"]   = eid
+                st.session_state["timer_started_at"] = datetime.now(timezone.utc).isoformat()
+                st.session_state["timer_client"]     = selected_client
+                st.rerun()
+        else:
+            if st.button("⏹️ Zastaviť meranie", use_container_width=True, type="secondary"):
+                db_stop_timer(
+                    st.session_state["timer_entry_id"],
+                    st.session_state["timer_started_at"],
+                )
+                elapsed = datetime.now(timezone.utc) - datetime.fromisoformat(
+                    st.session_state["timer_started_at"]
+                )
+                h, r = divmod(int(elapsed.total_seconds()), 3600)
+                m, s = divmod(r, 60)
+                client_name = st.session_state["timer_client"]
+                st.session_state["timer_running"]    = False
+                st.session_state["timer_entry_id"]   = None
+                st.session_state["timer_started_at"] = None
+                st.session_state["timer_client"]     = None
+                st.success(f"Uložené! Odpracoval si {h:02d}:{m:02d}:{s:02d} pre klienta **{client_name}**.")
+                st.rerun()
+
+    with col_display:
+        if st.session_state["timer_running"]:
+            elapsed = datetime.now(timezone.utc) - datetime.fromisoformat(
+                st.session_state["timer_started_at"]
+            )
+            elapsed_str = fmt_duration(int(elapsed.total_seconds()))
+            st.markdown(
+                f'<div class="timer-running">'
+                f'<p>Meriam čas pre <strong>{st.session_state["timer_client"]}</strong></p>'
+                f'<h1>{elapsed_str}</h1>'
+                f'<p style="font-size:.75rem">Stránku obnoví Streamlit automaticky</p>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+            # Auto-refresh každých 5 sekúnd počas merania
+            time.sleep(5)
+            st.rerun()
+        else:
+            st.markdown(
+                '<div class="timer-running" style="border-color:rgba(255,255,255,.15)">'
+                '<h1 style="color:rgba(255,255,255,.2)">00:00:00</h1>'
+                '<p>Timer je zastavený</p>'
+                '</div>',
+                unsafe_allow_html=True,
+            )
+
+    # ── Dnešné záznamy
+    st.divider()
+    st.subheader("Dnešné záznamy")
+    today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    all_entries = db_get_all_entries()
+    today_entries = [
+        e for e in all_entries
+        if datetime.fromisoformat(e["started_at"]) >= today_start
+    ]
+    if today_entries:
+        st.dataframe(entries_to_df(today_entries), use_container_width=True, hide_index=True)
+    else:
+        st.info("Dnes zatiaľ žiadne záznamy.")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# SEKCIA: REPORTY
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def page_reports():
+    st.header("📈 Reporty")
+
+    all_entries = db_get_all_entries()
+    if not all_entries:
+        st.info("Zatiaľ žiadne záznamy na zobrazenie.")
+        return
+
+    df = entries_to_df(all_entries)
+
+    # ── Filter podľa klienta
+    clients_list = ["Všetci"] + sorted(df["Klient"].unique().tolist())
+    selected = st.selectbox("Filtruj podľa klienta", clients_list)
+    if selected != "Všetci":
+        df = df[df["Klient"] == selected]
+
+    # ── Celkové štatistiky
+    total_hrs  = df["Hodiny"].sum()
+    total_earn = df["Zárobok €"].sum()
+    c1, c2 = st.columns(2)
+    c1.metric("Celkové hodiny", f"{total_hrs:.2f} h")
+    c2.metric("Celkový zárobok", f"{total_earn:.2f} €")
+
+    st.divider()
+
+    # ── Tabuľka
+    st.subheader("Všetky záznamy")
+    st.dataframe(df, use_container_width=True, hide_index=True)
+
+    # ── Export CSV
+    csv = df.to_csv(index=False).encode("utf-8")
+    st.download_button(
+        label="⬇️ Exportovať ako CSV",
+        data=csv,
+        file_name=f"timetrack_export_{datetime.now().strftime('%Y%m%d')}.csv",
+        mime="text/csv",
+    )
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# HLAVNÁ LOGIKA
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def main():
+    # Inicializácia session state
+    if "session" not in st.session_state: st.session_state["session"] = None
+    if "user"    not in st.session_state: st.session_state["user"]    = None
+
+    # Overenie autentifikácie
+    if not check_auth():
+        auth_page()
+        return
+
+    # ── Sidebar
+    with st.sidebar:
+        st.markdown('<div class="sidebar-logo">⏱️ TimeTrack CRM</div>', unsafe_allow_html=True)
+        user_email = st.session_state["user"].email
+        st.caption(f"Prihlásený: {user_email}")
+        st.divider()
+
+        page = st.radio(
+            "Navigácia",
+            options=["📊 Dashboard", "👥 Klienti", "⏱️ Trackovanie času", "📈 Reporty"],
+            label_visibility="collapsed",
+        )
+
+        st.divider()
+        if st.button("🚪 Odhlásiť sa", use_container_width=True):
+            supabase.auth.sign_out()
+            st.session_state["session"] = None
+            st.session_state["user"]    = None
+            st.rerun()
+
+    # ── Smerovanie stránok
+    if   page == "📊 Dashboard":          page_dashboard()
+    elif page == "👥 Klienti":            page_clients()
+    elif page == "⏱️ Trackovanie času":   page_tracker()
+    elif page == "📈 Reporty":            page_reports()
+
+
+if __name__ == "__main__":
+    main()
